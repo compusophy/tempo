@@ -290,11 +290,9 @@ where
                 self.cache_metrics.clone(),
             ));
         }
-        state_provider = if self.state_provider_metrics {
-            Box::new(InstrumentedStateProvider::new(state_provider, "builder"))
-        } else {
-            state_provider
-        };
+        if self.state_provider_metrics {
+            state_provider = Box::new(InstrumentedStateProvider::new(state_provider, "builder"));
+        }
 
         let state = StateProviderDatabase::new(&state_provider);
         let mut db = State::builder()
