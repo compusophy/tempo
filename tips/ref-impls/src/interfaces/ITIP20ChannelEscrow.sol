@@ -5,16 +5,25 @@ pragma solidity >=0.8.20 <0.9.0;
 /// @notice Reference interface for the TIP-1034 channel model.
 interface ITIP20ChannelEscrow {
 
-    struct Channel {
-        bool finalized;
-        uint64 closeRequestedAt;
+    struct ChannelDescriptor {
         address payer;
         address payee;
-        uint64 expiresAt;
         address token;
+        bytes32 salt;
         address authorizedSigner;
-        uint128 deposit;
-        uint128 settled;
+    }
+
+    struct ChannelState {
+        bool finalized;
+        uint32 closeRequestedAt;
+        uint32 expiresAt;
+        uint96 deposit;
+        uint96 settled;
+    }
+
+    struct Channel {
+        ChannelDescriptor descriptor;
+        ChannelState state;
     }
 
     function CLOSE_GRACE_PERIOD() external view returns (uint64);
@@ -23,36 +32,51 @@ interface ITIP20ChannelEscrow {
     function open(
         address payee,
         address token,
-        uint128 deposit,
+        uint96 deposit,
         bytes32 salt,
         address authorizedSigner,
-        uint64 expiresAt
+        uint32 expiresAt
     )
         external
         returns (bytes32 channelId);
 
-    function settle(bytes32 channelId, uint128 cumulativeAmount, bytes calldata signature) external;
-
-    function topUp(bytes32 channelId, uint256 additionalDeposit, uint64 newExpiresAt) external;
-
-    function close(
-        bytes32 channelId,
-        uint128 cumulativeAmount,
-        uint128 captureAmount,
+    function settle(
+        ChannelDescriptor calldata descriptor,
+        uint96 cumulativeAmount,
         bytes calldata signature
     )
         external;
 
-    function requestClose(bytes32 channelId) external;
+    function topUp(
+        ChannelDescriptor calldata descriptor,
+        uint96 additionalDeposit,
+        uint32 newExpiresAt
+    )
+        external;
 
-    function withdraw(bytes32 channelId) external;
+    function close(
+        ChannelDescriptor calldata descriptor,
+        uint96 cumulativeAmount,
+        uint96 captureAmount,
+        bytes calldata signature
+    )
+        external;
 
-    function getChannel(bytes32 channelId) external view returns (Channel memory);
+    function requestClose(ChannelDescriptor calldata descriptor) external;
 
-    function getChannelsBatch(bytes32[] calldata channelIds)
+    function withdraw(ChannelDescriptor calldata descriptor) external;
+
+    function getChannel(ChannelDescriptor calldata descriptor)
         external
         view
-        returns (Channel[] memory);
+        returns (Channel memory);
+
+    function getChannelState(bytes32 channelId) external view returns (ChannelState memory);
+
+    function getChannelStatesBatch(bytes32[] calldata channelIds)
+        external
+        view
+        returns (ChannelState[] memory);
 
     function computeChannelId(
         address payer,
@@ -67,7 +91,7 @@ interface ITIP20ChannelEscrow {
 
     function getVoucherDigest(
         bytes32 channelId,
-        uint128 cumulativeAmount
+        uint96 cumulativeAmount
     )
         external
         view
@@ -82,26 +106,26 @@ interface ITIP20ChannelEscrow {
         address token,
         address authorizedSigner,
         bytes32 salt,
-        uint128 deposit,
-        uint64 expiresAt
+        uint96 deposit,
+        uint32 expiresAt
     );
 
     event Settled(
         bytes32 indexed channelId,
         address indexed payer,
         address indexed payee,
-        uint128 cumulativeAmount,
-        uint128 deltaPaid,
-        uint128 newSettled
+        uint96 cumulativeAmount,
+        uint96 deltaPaid,
+        uint96 newSettled
     );
 
     event TopUp(
         bytes32 indexed channelId,
         address indexed payer,
         address indexed payee,
-        uint128 additionalDeposit,
-        uint128 newDeposit,
-        uint64 newExpiresAt
+        uint96 additionalDeposit,
+        uint96 newDeposit,
+        uint32 newExpiresAt
     );
 
     event CloseRequested(
@@ -115,8 +139,8 @@ interface ITIP20ChannelEscrow {
         bytes32 indexed channelId,
         address indexed payer,
         address indexed payee,
-        uint128 settledToPayee,
-        uint128 refundedToPayer
+        uint96 settledToPayee,
+        uint96 refundedToPayer
     );
 
     event CloseRequestCancelled(
