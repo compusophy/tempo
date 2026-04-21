@@ -121,8 +121,8 @@ contract TIP20ChannelEscrow is ITIP20ChannelEscrow {
         if (additionalDeposit > 0) {
             channel.deposit += additionalDeposit;
 
-            bool success = ITIP20(descriptor.token)
-                .transferFrom(msg.sender, address(this), additionalDeposit);
+            bool success =
+                ITIP20(descriptor.token).transferFrom(msg.sender, address(this), additionalDeposit);
             if (!success) revert TransferFailed();
         }
 
