@@ -105,6 +105,28 @@ const KEY_AUTH_PER_LIMIT_GAS: u64 = 22_000;
 /// Total: 2*2100 + 100 + 3*2900 = 13,000 gas
 pub const EXPIRING_NONCE_GAS: u64 = 2 * COLD_SLOAD_COST + 100 + 3 * WARM_SSTORE_RESET;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct CallScopeStorageWrites {
+    set_rows: u64,
+    reset_rows: u64,
+}
+
+impl CallScopeStorageWrites {
+    #[inline]
+    fn add_inserted_set(&mut self, len: u64) {
+        if len == 0 {
+            return;
+        }
+
+        // Set insertions write position+value rows for every element. The shared vec length slot is
+        // a fresh set on the first insertion and a warm reset on every later insertion.
+        self.set_rows = self
+            .set_rows
+            .saturating_add(len.saturating_mul(2).saturating_add(1));
+        self.reset_rows = self.reset_rows.saturating_add(len.saturating_sub(1));
+    }
+}
+
 /// Calculates the gas cost for verifying a primitive signature.
 ///
 /// Returns the additional gas required beyond the base transaction cost:
@@ -138,43 +160,50 @@ fn tempo_signature_verification_gas(signature: &TempoSignature) -> u64 {
     }
 }
 
-/// Counts the storage rows written by T3 call-scope configuration.
+/// Counts the storage writes performed by T3 call-scope configuration.
 ///
-/// This only covers the rows that already pay the dynamic SSTORE set cost. The helper
-/// bookkeeping around scope persistence is charged separately via a rounded surcharge.
-fn call_scope_storage_slots(auth: &tempo_primitives::transaction::KeyAuthorization) -> u64 {
+/// This only covers the SSTORE rows themselves. The helper bookkeeping around scope persistence is
+/// charged separately via a rounded surcharge.
+fn call_scope_storage_writes(
+    auth: &tempo_primitives::transaction::KeyAuthorization,
+) -> CallScopeStorageWrites {
     match auth.allowed_calls.as_ref() {
-        None => 0,
-        Some(scopes) if scopes.is_empty() => 1,
+        None => CallScopeStorageWrites::default(),
+        Some(scopes) if scopes.is_empty() => CallScopeStorageWrites {
+            set_rows: 1,
+            reset_rows: 0,
+        },
         Some(scopes) => {
-            let mut selectors = 0u64;
-            let mut constrained_selectors = 0u64;
-            let mut recipients = 0u64;
+            let mut writes = CallScopeStorageWrites {
+                // `is_scoped = true`
+                set_rows: 1,
+                reset_rows: 0,
+            };
+
+            writes.add_inserted_set(scopes.len() as u64);
 
             for scope in scopes {
-                selectors += scope.selector_rules.len() as u64;
+                writes.add_inserted_set(scope.selector_rules.len() as u64);
+
                 for rule in &scope.selector_rules {
                     if !rule.recipients.is_empty() {
-                        constrained_selectors += 1;
-                        recipients += rule.recipients.len() as u64;
+                        // Recipient sets are written in one shot, so their length slot is always
+                        // a fresh set rather than a repeated reset.
+                        writes.set_rows = writes
+                            .set_rows
+                            .saturating_add(1 + (rule.recipients.len() as u64).saturating_mul(2));
                     }
                 }
             }
 
-            // Storage write accounting:
-            // - account mode write: 1
-            // - each target insertion: 3
-            // - each selector insertion: 3
-            // - recipient-constrained selectors also write recipient set length: +1 per selector
-            // - recipient set values+positions: +2 per recipient
-            1 + scopes.len() as u64 * 3 + selectors * 3 + constrained_selectors + recipients * 2
+            writes
         }
     }
 }
 
 /// Charges the unpriced scope-helper bookkeeping for T3 key authorizations.
 ///
-/// The dynamic SSTORE rows are already counted by `call_scope_storage_slots()`. What remains is the
+/// The dynamic SSTORE rows are already counted by `call_scope_storage_writes()`. What remains is the
 /// helper work around them: clearing the empty scope tree for fresh keys, target/set maintenance,
 /// selector/set maintenance, and recipient-set writes. We use rounded constants here because the
 /// goal is to stop the undercharge without mirroring every storage helper exactly.
@@ -314,9 +343,14 @@ fn calculate_key_authorization_gas(
 
         // T3+: include scoped-call storage rows in intrinsic gas.
         if spec.is_t3() {
+            let scope_writes = call_scope_storage_writes(&key_auth.authorization);
+            let sstore_reset_cost =
+                gas_params.sstore_static_gas() + gas_params.sstore_reset_without_cold_load_cost();
             total = total
                 .saturating_add(
-                    sstore_cost.saturating_mul(call_scope_storage_slots(&key_auth.authorization)),
+                    sstore_cost
+                        .saturating_mul(scope_writes.set_rows)
+                        .saturating_add(sstore_reset_cost.saturating_mul(scope_writes.reset_rows)),
                 )
                 .saturating_add(call_scope_extra_gas(&key_auth.authorization));
         }
@@ -2878,6 +2912,48 @@ mod tests {
         // recipient, which keeps larger scope trees from being materially underpriced.
         let expected = ECRECOVER_GAS + sload + sstore * (1 + 12) + BUFFER + 29_000;
         assert_eq!(gas, expected, "T3 scope writes should be fully charged");
+
+        let multi_scope = SignedKeyAuthorization {
+            authorization: KeyAuthorization::unrestricted(
+                1,
+                SignatureType::Secp256k1,
+                Address::random(),
+            )
+            .with_allowed_calls(vec![
+                tempo_primitives::transaction::CallScope {
+                    target: Address::random(),
+                    selector_rules: vec![
+                        tempo_primitives::transaction::SelectorRule {
+                            selector: [0xa9, 0x05, 0x9c, 0xbb],
+                            recipients: vec![],
+                        },
+                        tempo_primitives::transaction::SelectorRule {
+                            selector: [0x09, 0x5e, 0xa7, 0xb3],
+                            recipients: vec![],
+                        },
+                    ],
+                },
+                tempo_primitives::transaction::CallScope {
+                    target: Address::random(),
+                    selector_rules: vec![],
+                },
+            ]),
+            signature: PrimitiveSignature::Secp256k1(alloy_primitives::Signature::test_signature()),
+        };
+
+        let gas = calculate_key_authorization_gas(&multi_scope, &t1b_gas_params, TempoHardfork::T3);
+        let warm_reset = t1b_gas_params.sstore_static_gas()
+            + t1b_gas_params.sstore_reset_without_cold_load_cost();
+        // 11 fresh scope rows:
+        // - is_scoped(1)
+        // - top-level targets set with 2 entries: positions(2) + values(2) + first len write(1)
+        // - first target selector set with 2 entries: positions(2) + values(2) + first len write(1)
+        // plus 2 repeated vec length-slot writes charged at warm reset instead of SSTORE_SET.
+        let expected = ECRECOVER_GAS + sload + sstore * (1 + 11) + warm_reset * 2 + BUFFER + 33_000;
+        assert_eq!(
+            gas, expected,
+            "T3 scope writes should charge repeated set length updates at warm reset cost"
+        );
     }
 
     #[test]
