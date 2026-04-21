@@ -18,11 +18,7 @@ contract TIP20ChannelEscrow is ITIP20ChannelEscrow {
 
     uint64 public constant CLOSE_GRACE_PERIOD = 15 minutes;
 
-    uint256 internal constant _DEPOSIT_OFFSET = 96;
-    uint256 internal constant _EXPIRES_AT_OFFSET = 192;
-    uint256 internal constant _STATUS_OFFSET = 224;
-    uint32 internal constant _FINALIZED_STATUS = 1;
-    uint32 internal constant _CLOSE_REQUEST_OFFSET = 2;
+    uint32 internal constant _FINALIZED_CLOSE_DATA = 1;
 
     bytes32 internal constant _EIP712_DOMAIN_TYPEHASH = keccak256(
         "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
@@ -30,7 +26,7 @@ contract TIP20ChannelEscrow is ITIP20ChannelEscrow {
     bytes32 internal constant _NAME_HASH = keccak256("TIP20 Channel Escrow");
     bytes32 internal constant _VERSION_HASH = keccak256("1");
 
-    mapping(bytes32 => uint256) internal channelStates;
+    mapping(bytes32 => ChannelState) internal channelStates;
 
     function open(
         address payee,
@@ -49,17 +45,10 @@ contract TIP20ChannelEscrow is ITIP20ChannelEscrow {
         if (expiresAt <= block.timestamp) revert InvalidExpiry();
 
         channelId = computeChannelId(msg.sender, payee, token, salt, authorizedSigner);
-        if (channelStates[channelId] != 0) revert ChannelAlreadyExists();
+        if (_channelExists(channelStates[channelId])) revert ChannelAlreadyExists();
 
-        channelStates[channelId] = _encodeChannelState(
-            ChannelState({
-                finalized: false,
-                closeRequestedAt: 0,
-                expiresAt: expiresAt,
-                deposit: deposit,
-                settled: 0
-            })
-        );
+        channelStates[channelId] =
+            ChannelState({ settled: 0, deposit: deposit, expiresAt: expiresAt, closeData: 0 });
 
         bool success = ITIP20(token).transferFrom(msg.sender, address(this), deposit);
         if (!success) revert TransferFailed();
@@ -77,25 +66,24 @@ contract TIP20ChannelEscrow is ITIP20ChannelEscrow {
         external
     {
         bytes32 channelId = _channelId(descriptor);
-        ChannelState memory channel = _loadChannelState(channelId);
+        ChannelState storage packed = _loadChannelState(channelId);
 
         if (msg.sender != descriptor.payee) revert NotPayee();
-        if (channel.finalized) revert ChannelFinalized();
-        if (_isExpired(channel.expiresAt)) revert ChannelExpiredError();
-        if (cumulativeAmount > channel.deposit) revert AmountExceedsDeposit();
-        if (cumulativeAmount <= channel.settled) revert AmountNotIncreasing();
+        if (_isFinalized(packed)) revert ChannelFinalized();
+        if (_isExpired(packed.expiresAt)) revert ChannelExpiredError();
+        if (cumulativeAmount > packed.deposit) revert AmountExceedsDeposit();
+        if (cumulativeAmount <= packed.settled) revert AmountNotIncreasing();
 
         _validateVoucher(descriptor, channelId, cumulativeAmount, signature);
 
-        uint96 delta = cumulativeAmount - channel.settled;
-        channel.settled = cumulativeAmount;
-        channelStates[channelId] = _encodeChannelState(channel);
+        uint96 delta = cumulativeAmount - packed.settled;
+        packed.settled = cumulativeAmount;
 
         bool success = ITIP20(descriptor.token).transfer(descriptor.payee, delta);
         if (!success) revert TransferFailed();
 
         emit Settled(
-            channelId, descriptor.payer, descriptor.payee, cumulativeAmount, delta, channel.settled
+            channelId, descriptor.payer, descriptor.payee, cumulativeAmount, delta, packed.settled
         );
     }
 
@@ -107,19 +95,19 @@ contract TIP20ChannelEscrow is ITIP20ChannelEscrow {
         external
     {
         bytes32 channelId = _channelId(descriptor);
-        ChannelState memory channel = _loadChannelState(channelId);
+        ChannelState storage packed = _loadChannelState(channelId);
 
         if (msg.sender != descriptor.payer) revert NotPayer();
-        if (channel.finalized) revert ChannelFinalized();
+        if (_isFinalized(packed)) revert ChannelFinalized();
 
-        if (additionalDeposit > type(uint96).max - channel.deposit) revert DepositOverflow();
+        if (additionalDeposit > type(uint96).max - packed.deposit) revert DepositOverflow();
         if (newExpiresAt != 0) {
             if (newExpiresAt <= block.timestamp) revert InvalidExpiry();
-            if (newExpiresAt <= channel.expiresAt) revert InvalidExpiry();
+            if (newExpiresAt <= packed.expiresAt) revert InvalidExpiry();
         }
 
         if (additionalDeposit > 0) {
-            channel.deposit += additionalDeposit;
+            packed.deposit += additionalDeposit;
 
             bool success =
                 ITIP20(descriptor.token).transferFrom(msg.sender, address(this), additionalDeposit);
@@ -127,36 +115,33 @@ contract TIP20ChannelEscrow is ITIP20ChannelEscrow {
         }
 
         if (newExpiresAt != 0) {
-            channel.expiresAt = newExpiresAt;
+            packed.expiresAt = newExpiresAt;
         }
 
-        if (channel.closeRequestedAt != 0) {
-            channel.closeRequestedAt = 0;
+        if (_closeRequestedAt(packed) != 0) {
+            packed.closeData = 0;
             emit CloseRequestCancelled(channelId, descriptor.payer, descriptor.payee);
         }
-
-        channelStates[channelId] = _encodeChannelState(channel);
 
         emit TopUp(
             channelId,
             descriptor.payer,
             descriptor.payee,
             additionalDeposit,
-            channel.deposit,
-            channel.expiresAt
+            packed.deposit,
+            packed.expiresAt
         );
     }
 
     function requestClose(ChannelDescriptor calldata descriptor) external {
         bytes32 channelId = _channelId(descriptor);
-        ChannelState memory channel = _loadChannelState(channelId);
+        ChannelState storage packed = _loadChannelState(channelId);
 
         if (msg.sender != descriptor.payer) revert NotPayer();
-        if (channel.finalized) revert ChannelFinalized();
+        if (_isFinalized(packed)) revert ChannelFinalized();
 
-        if (channel.closeRequestedAt == 0) {
-            channel.closeRequestedAt = uint32(block.timestamp);
-            channelStates[channelId] = _encodeChannelState(channel);
+        if (_closeRequestedAt(packed) == 0) {
+            packed.closeData = uint32(block.timestamp);
             emit CloseRequested(
                 channelId,
                 descriptor.payer,
@@ -175,28 +160,27 @@ contract TIP20ChannelEscrow is ITIP20ChannelEscrow {
         external
     {
         bytes32 channelId = _channelId(descriptor);
-        ChannelState memory channel = _loadChannelState(channelId);
+        ChannelState storage packed = _loadChannelState(channelId);
 
         if (msg.sender != descriptor.payee) revert NotPayee();
-        if (channel.finalized) revert ChannelFinalized();
+        if (_isFinalized(packed)) revert ChannelFinalized();
 
-        uint96 previousSettled = channel.settled;
+        uint96 previousSettled = packed.settled;
         if (captureAmount < previousSettled || captureAmount > cumulativeAmount) {
             revert CaptureAmountInvalid();
         }
-        if (captureAmount > channel.deposit) revert AmountExceedsDeposit();
+        if (captureAmount > packed.deposit) revert AmountExceedsDeposit();
 
         if (captureAmount > previousSettled) {
-            if (_isExpired(channel.expiresAt)) revert ChannelExpiredError();
+            if (_isExpired(packed.expiresAt)) revert ChannelExpiredError();
             _validateVoucher(descriptor, channelId, cumulativeAmount, signature);
         }
 
         uint96 delta = captureAmount - previousSettled;
-        uint96 refund = channel.deposit - captureAmount;
+        uint96 refund = packed.deposit - captureAmount;
 
-        channel.settled = captureAmount;
-        channel.finalized = true;
-        channelStates[channelId] = _encodeChannelState(channel);
+        packed.settled = captureAmount;
+        packed.closeData = _FINALIZED_CLOSE_DATA;
 
         if (delta > 0) {
             bool payeeTransferSucceeded = ITIP20(descriptor.token).transfer(descriptor.payee, delta);
@@ -214,19 +198,19 @@ contract TIP20ChannelEscrow is ITIP20ChannelEscrow {
 
     function withdraw(ChannelDescriptor calldata descriptor) external {
         bytes32 channelId = _channelId(descriptor);
-        ChannelState memory channel = _loadChannelState(channelId);
+        ChannelState storage packed = _loadChannelState(channelId);
 
         if (msg.sender != descriptor.payer) revert NotPayer();
-        if (channel.finalized) revert ChannelFinalized();
+        if (_isFinalized(packed)) revert ChannelFinalized();
 
-        bool closeGracePassed = channel.closeRequestedAt != 0
-            && block.timestamp >= uint256(channel.closeRequestedAt) + CLOSE_GRACE_PERIOD;
+        uint32 closeRequestedAt = _closeRequestedAt(packed);
+        bool closeGracePassed = closeRequestedAt != 0
+            && block.timestamp >= uint256(closeRequestedAt) + CLOSE_GRACE_PERIOD;
 
-        if (!closeGracePassed && !_isExpired(channel.expiresAt)) revert CloseNotReady();
+        if (!closeGracePassed && !_isExpired(packed.expiresAt)) revert CloseNotReady();
 
-        uint96 refund = channel.deposit - channel.settled;
-        channel.finalized = true;
-        channelStates[channelId] = _encodeChannelState(channel);
+        uint96 refund = packed.deposit - packed.settled;
+        packed.closeData = _FINALIZED_CLOSE_DATA;
 
         if (refund > 0) {
             bool success = ITIP20(descriptor.token).transfer(descriptor.payer, refund);
@@ -234,7 +218,7 @@ contract TIP20ChannelEscrow is ITIP20ChannelEscrow {
         }
 
         emit ChannelExpired(channelId, descriptor.payer, descriptor.payee);
-        emit ChannelClosed(channelId, descriptor.payer, descriptor.payee, channel.settled, refund);
+        emit ChannelClosed(channelId, descriptor.payer, descriptor.payee, packed.settled, refund);
     }
 
     function getChannel(ChannelDescriptor calldata descriptor)
@@ -249,11 +233,11 @@ contract TIP20ChannelEscrow is ITIP20ChannelEscrow {
             salt: descriptor.salt,
             authorizedSigner: descriptor.authorizedSigner
         });
-        channel.state = _decodeChannelState(channelStates[_channelId(descriptor)]);
+        channel.state = channelStates[_channelId(descriptor)];
     }
 
     function getChannelState(bytes32 channelId) external view returns (ChannelState memory) {
-        return _decodeChannelState(channelStates[channelId]);
+        return channelStates[channelId];
     }
 
     function getChannelStatesBatch(bytes32[] calldata channelIds)
@@ -265,7 +249,7 @@ contract TIP20ChannelEscrow is ITIP20ChannelEscrow {
         states = new ChannelState[](length);
 
         for (uint256 i = 0; i < length; ++i) {
-            states[i] = _decodeChannelState(channelStates[channelIds[i]]);
+            states[i] = channelStates[channelIds[i]];
         }
     }
 
@@ -313,50 +297,29 @@ contract TIP20ChannelEscrow is ITIP20ChannelEscrow {
         );
     }
 
-    function _loadChannelState(bytes32 channelId) internal view returns (ChannelState memory) {
-        uint256 packedState = channelStates[channelId];
-        if (packedState == 0) revert ChannelNotFound();
-        return _decodeChannelState(packedState);
+    function _loadChannelState(bytes32 channelId)
+        internal
+        view
+        returns (ChannelState storage packed)
+    {
+        packed = channelStates[channelId];
+        if (!_channelExists(packed)) revert ChannelNotFound();
     }
 
-    function _decodeChannelState(uint256 packedState)
-        internal
-        pure
-        returns (ChannelState memory state)
-    {
-        if (packedState == 0) {
-            return state;
-        }
-
-        uint32 status = uint32(packedState >> _STATUS_OFFSET);
-        state.finalized = status == _FINALIZED_STATUS;
-        state.closeRequestedAt =
-            status >= _CLOSE_REQUEST_OFFSET ? status - _CLOSE_REQUEST_OFFSET : 0;
-        state.expiresAt = uint32(packedState >> _EXPIRES_AT_OFFSET);
-        state.deposit = uint96(packedState >> _DEPOSIT_OFFSET);
-        state.settled = uint96(packedState);
-    }
-
-    function _encodeChannelState(ChannelState memory state)
-        internal
-        pure
-        returns (uint256 packedState)
-    {
-        uint32 status;
-        if (state.finalized) {
-            status = _FINALIZED_STATUS;
-        } else if (state.closeRequestedAt != 0) {
-            status = state.closeRequestedAt + _CLOSE_REQUEST_OFFSET;
-        }
-
-        packedState = uint256(state.settled);
-        packedState |= uint256(state.deposit) << _DEPOSIT_OFFSET;
-        packedState |= uint256(state.expiresAt) << _EXPIRES_AT_OFFSET;
-        packedState |= uint256(status) << _STATUS_OFFSET;
+    function _channelExists(ChannelState storage packed) internal view returns (bool) {
+        return packed.deposit != 0;
     }
 
     function _isExpired(uint32 expiresAt) internal view returns (bool) {
         return block.timestamp >= expiresAt;
+    }
+
+    function _isFinalized(ChannelState storage packed) internal view returns (bool) {
+        return packed.closeData == _FINALIZED_CLOSE_DATA;
+    }
+
+    function _closeRequestedAt(ChannelState storage packed) internal view returns (uint32) {
+        return packed.closeData > _FINALIZED_CLOSE_DATA ? packed.closeData : 0;
     }
 
     function _validateVoucher(
